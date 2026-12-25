@@ -636,6 +636,57 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
 }
 // r285: the exact donor pmNotify is an Unsupported stub. Fulfill only the
 // non-GuC frequency query, preserving the native writer/timer/idle transitions.
+static uintptr_t tglOrigCalcMaxGpuPhys {};
+static uint64_t tglWrapCalcMaxGpuPhys(void *accel, uint64_t hostRamBytes) {
+	uint64_t ret = FunctionCast(tglWrapCalcMaxGpuPhys, tglOrigCalcMaxGpuPhys)(accel, hostRamBytes);
+	if (checkKernelArgument("-wex-vram-auto") && accel && hostRamBytes >= (16ULL << 30)) {
+		auto *memMgr = *reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(accel) + 0x1260);
+		if (memMgr) {
+			// Apple's IntelAccelerator::calcMaxGPUPhysicalMemoryBytes clamps to 7 GB.
+			// Scale proportionally to 50% of host RAM (capped at 96 GB), page-aligned.
+			uint64_t target = (hostRamBytes >> 1) & ~0xFFFULL;
+			if (target > (96ULL << 30)) target = (96ULL << 30);
+			*reinterpret_cast<uint64_t *>(memMgr + 0x28) = target;
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLMaxGPUPhysMB", static_cast<uint32_t>(target >> 20), 32);
+			return target;
+		}
+	}
+	return ret;
+}
+static uintptr_t tglOrigMemMgrInit {};
+static bool tglWrapMemMgrInit(void *mgr, void *accel, const uint32_t *sharedMemInfo, const void *stolenMemInfo) {
+	uint32_t patchedShared[4] {};
+	const uint32_t *argShared = sharedMemInfo;
+	bool boosted = false;
+	const bool wantAuto = checkKernelArgument("-wex-vram-auto");
+	if (wantAuto && sharedMemInfo && max_mem >= (16ULL << 30) && sharedMemInfo[1] >= 0x40000000u && sharedMemInfo[1] < 0xE0000000u) {
+		memcpy(patchedShared, sharedMemInfo, sizeof(patchedShared));
+		patchedShared[1] = 0xE0000000u;
+		argShared = patchedShared;
+		boosted = true;
+	}
+	const bool ok = FunctionCast(tglWrapMemMgrInit, tglOrigMemMgrInit)(mgr, accel, argShared, stolenMemInfo);
+	if (ok && boosted && accel) {
+		auto a = static_cast<uint8_t *>(accel);
+		// ~36% of host RAM, 256 MB aligned, avoiding exact 4096 MB multiples (low32 == 0 fallback).
+		uint64_t targetMB = ((max_mem >> 20) * 36ULL / 100ULL) & ~255ULL;
+		if (targetMB < 3584ULL) targetMB = 3584ULL;
+		if (targetMB > 65024ULL) targetMB = 65024ULL;
+		if ((targetMB % 4096ULL) == 0) targetMB -= 512ULL;
+		const uint64_t targetBytes = targetMB << 20;
+		if (mgr) {
+			auto m = static_cast<uint8_t *>(mgr);
+			*reinterpret_cast<uint64_t *>(m + 0x30) = targetBytes;
+			*reinterpret_cast<uint64_t *>(m + 0x90) = targetBytes;
+			reinterpret_cast<IORegistryEntry *>(accel)->setProperty("VRAM,totalMB", static_cast<uint32_t>(targetMB), 32);
+		}
+		uint64_t cur = *reinterpret_cast<uint64_t *>(a + 0xca8);
+		if (cur < targetBytes) *reinterpret_cast<uint64_t *>(a + 0xca8) = targetBytes;
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLVRAMUnlockMB", static_cast<uint32_t>(targetMB), 32);
+	}
+	return ok;
+}
+
 uintptr_t tglOriginalPMNotify {};
 uint64_t tglHostRPSCalls {}, tglHostRPSAnswered {};
 uint32_t tglHostRPSLast {}, tglHostRPSCap {};
@@ -13271,6 +13322,29 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 				}
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLIOSurfaceCCSPolicyReady",iosCCSOK);
+			// Opt-in adaptive VRAM budget (-wex-vram-auto) for 16-192 GB hosts.
+			if (checkKernelArgument("-wex-vram-auto")) {
+				const char *memSym = "__ZN15IGMemoryManager4initEP16IntelAcceleratorRK18IntelSharedMemInfoRK14_stolenMemInfo";
+				bool vramReady = size > 0xE700 &&
+					patcher.solveSymbol<mach_vm_address_t>(index, memSym, address, size) == address + 0xE580;
+				patcher.clearError();
+				if (vramReady) {
+					KernelPatcher::RouteRequest route(memSym, tglWrapMemMgrInit, tglOrigMemMgrInit);
+					vramReady = patcher.routeMultiple(index, &route, 1, address, size);
+					patcher.clearError();
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLVRAMUnlockReady", vramReady);
+				const char *physSym = "__ZN16IntelAccelerator29calcMaxGPUPhysicalMemoryBytesEy";
+				bool physReady = size > 0x28400 &&
+					patcher.solveSymbol<mach_vm_address_t>(index, physSym, address, size) == address + 0x283b4;
+				patcher.clearError();
+				if (physReady) {
+					KernelPatcher::RouteRequest route(physSym, tglWrapCalcMaxGpuPhys, tglOrigCalcMaxGpuPhys);
+					physReady = patcher.routeMultiple(index, &route, 1, address, size);
+					patcher.clearError();
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLMaxGPUPhysReady", physReady);
+			}
 			// r119: retain native RCS flush -> stamp order and all runtime address/
 			// notification fields. Gen12 flushes HDC before completion; Linux v6.12
 			// gen12_emit_fini_breadcrumb_rcs also requires DepthStall (1409600907).
