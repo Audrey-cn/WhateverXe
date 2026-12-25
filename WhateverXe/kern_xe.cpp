@@ -16063,6 +16063,13 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCDecodeCapabilities")))
 		that->setProperty("IOGVAHEVCDecode", "2");
 
+	// Opt-in VideoToolbox VP9 hardware decode admission keys matching paired ICL host
+	// (AppleGVAVPXDecoder.bundle requires IOGVAXDecode).
+	if (checkKernelArgument("-wex-vp9-vt") && !that->getProperty("IOGVAXDecode")) {
+		that->setProperty("IOGVAXDecode", "2");
+		that->setProperty("IOGVAVP9Decode", "2");
+	}
+
 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
 		SYSLOG("igfx", "TGL blit scratch parameter mismatch");
 		return false;
